@@ -21,7 +21,7 @@ std::wstring GetProcessNameFromPath(const std::wstring& path) {
     return (pos != std::wstring::npos) ? path.substr(pos + 1) : path;
 }
 
-// 将设备路径转换为DOS路径
+// 将设备路径转换为 DOS 路径
 std::wstring GetDosPathFromNtPath(const std::wstring& ntPath) {
     WCHAR drives[MAX_PATH] = { 0 };
     if (GetLogicalDriveStringsW(MAX_PATH, drives) == 0) {
@@ -30,11 +30,12 @@ std::wstring GetDosPathFromNtPath(const std::wstring& ntPath) {
 
     for (WCHAR* drive = drives; *drive; drive += 4) {
         WCHAR devicePath[MAX_PATH] = { 0 };
-        drive[2] = L'\\'; // 将 "C:" 改为 "C:\"
+        // 不要改写 drives 缓冲区：原实现会把 ':' 后的 NUL 改成 '\' 再恢复，
+        // 一旦 QueryDosDeviceW 失败就 continue，缓冲区被破坏，
+        // 后续盘符会拼出错误的前缀（如 "C:\D:\..."），甚至越界读取。
         if (QueryDosDeviceW(std::wstring(drive, 2).c_str(), devicePath, MAX_PATH) == 0) {
             continue;
         }
-        drive[2] = L'\0'; // 恢复为 "C:"
 
         size_t devicePathLen = wcslen(devicePath);
         if (_wcsnicmp(ntPath.c_str(), devicePath, devicePathLen) == 0) {
@@ -42,6 +43,23 @@ std::wstring GetDosPathFromNtPath(const std::wstring& ntPath) {
         }
     }
     return ntPath;
+}
+
+// 获取进程完整路径：优先使用 QueryFullProcessImageNameW（直接返回 DOS 路径）。
+// 它只需 PROCESS_QUERY_LIMITED_INFORMATION，对受保护进程兼容性更好；
+// 失败时回退到 GetProcessImageFileNameW（返回 NT 设备路径，需转换）。
+std::wstring GetProcessImagePath(HANDLE hProcess) {
+    WCHAR path[MAX_PATH * 2] = { 0 };
+    DWORD size = MAX_PATH * 2;
+    if (QueryFullProcessImageNameW(hProcess, 0, path, &size) != 0) {
+        return path;
+    }
+
+    WCHAR ntPath[MAX_PATH] = { 0 };
+    if (GetProcessImageFileNameW(hProcess, ntPath, MAX_PATH) > 0) {
+        return GetDosPathFromNtPath(ntPath);
+    }
+    return L"";
 }
 
 std::wstring GetFullPathAndRemoveQuotes(const std::wstring& path) {
@@ -112,13 +130,15 @@ bool ElevatePrivilege(const std::wstring& privilegeName) {
     return AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(TOKEN_PRIVILEGES), NULL, NULL) != 0;
 }
 
-std::vector<ProcessInfo> GetProcessesUsingFile(const std::wstring& filePath) {
+std::vector<ProcessInfo> GetProcessesUsingFile(const std::wstring& filePath, std::wstring& diagnostic) {
     std::vector<ProcessInfo> processes;
     std::wstring fullPath = GetFullPathAndRemoveQuotes(filePath);
-    
+
     // 检查路径是否存在
     DWORD attrs = GetFileAttributesW(fullPath.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES) {
+        diagnostic = L"找不到指定路径：" + fullPath +
+                     L"\n请确认拖放的是文件或文件夹本身，而不是快捷方式。";
         return processes;
     }
 
@@ -130,6 +150,7 @@ std::vector<ProcessInfo> GetProcessesUsingFile(const std::wstring& filePath) {
     WCHAR sessionKey[CCH_RM_SESSION_KEY + 1] = { 0 };
     DWORD error = RmStartSession(&sessionHandle, 0, sessionKey);
     if (error != ERROR_SUCCESS) {
+        diagnostic = L"启动 Restart Manager 会话失败，错误码：" + std::to_wstring(error);
         return processes;
     }
 
@@ -138,12 +159,13 @@ std::vector<ProcessInfo> GetProcessesUsingFile(const std::wstring& filePath) {
         WIN32_FIND_DATAW findData;
         std::wstring searchPath = fullPath + L"\\*";
         HANDLE hFind = FindFirstFileW(searchPath.c_str(), &findData);
-        
+
         if (hFind != INVALID_HANDLE_VALUE) {
             do {
                 if (wcscmp(findData.cFileName, L".") != 0 && wcscmp(findData.cFileName, L"..") != 0) {
                     std::wstring subFilePath = fullPath + L"\\" + findData.cFileName;
-                    auto fileProcesses = GetProcessesUsingFile(subFilePath);
+                    std::wstring subDiagnostic;
+                    auto fileProcesses = GetProcessesUsingFile(subFilePath, subDiagnostic);
                     for (const auto& proc : fileProcesses) {
                         if (std::find_if(processes.begin(), processes.end(),
                             [&](const ProcessInfo& p) { return p.processId == proc.processId; }) == processes.end()) {
@@ -158,59 +180,83 @@ std::vector<ProcessInfo> GetProcessesUsingFile(const std::wstring& filePath) {
         return processes;
     }
 
-    // 尝试打开文件以检查是否被锁定
-    HANDLE hFile = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        CloseHandle(hFile);
-    }
-    
     PCWSTR files[] = { fullPath.c_str() };
     error = RmRegisterResources(sessionHandle, 1, files, 0, NULL, 0, NULL);
-    
+
     if (error == ERROR_SUCCESS) {
         UINT processInfoNeeded = 0;
         UINT processInfoCount = 16;
         std::vector<RM_PROCESS_INFO> processInfo(processInfoCount);
         DWORD reason;
-        
+
         error = RmGetList(sessionHandle, &processInfoNeeded, &processInfoCount, processInfo.data(), &reason);
         if (error == ERROR_MORE_DATA) {
             processInfo.resize(processInfoNeeded);
             processInfoCount = processInfoNeeded;
             error = RmGetList(sessionHandle, &processInfoNeeded, &processInfoCount, processInfo.data(), &reason);
         }
-        
+
         if (error == ERROR_SUCCESS) {
             for (UINT i = 0; i < processInfoCount; i++) {
-                HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 
+                HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
                                            FALSE, processInfo[i].Process.dwProcessId);
                 if (hProcess) {
-                    WCHAR processPath[MAX_PATH];
-                    if (GetProcessImageFileNameW(hProcess, processPath, MAX_PATH) > 0) {
+                    std::wstring processPath = GetProcessImagePath(hProcess);
+                    CloseHandle(hProcess);
+                    if (!processPath.empty()) {
                         ProcessInfo pi;
                         pi.processId = processInfo[i].Process.dwProcessId;
-                        pi.processPath = GetDosPathFromNtPath(processPath);
-                        pi.processName = GetProcessNameFromPath(pi.processPath);
+                        pi.processPath = processPath;
+                        pi.processName = GetProcessNameFromPath(processPath);
                         processes.push_back(pi);
                     }
-                    CloseHandle(hProcess);
                 }
             }
+            if (processInfoCount > 0 && processes.empty()) {
+                diagnostic = L"检测到 " + std::to_wstring(processInfoCount) +
+                             L" 个占用进程，但无法读取其路径（权限不足）。请右键选择“以管理员身份运行”。";
+            }
+        } else {
+            diagnostic = L"获取占用进程列表失败，错误码：" + std::to_wstring(error);
+        }
+    } else {
+        diagnostic = L"注册待检查资源失败，错误码：" + std::to_wstring(error);
+    }
+
+    RmEndSession(sessionHandle);
+    return processes;
+}
+
+struct TerminateSummary {
+    int succeeded = 0;
+    int failed = 0;
+    std::wstring detail;
+};
+
+// 结束列表中全部进程，不做任何过滤
+TerminateSummary TerminateProcesses(const std::vector<ProcessInfo>& processes) {
+    TerminateSummary summary;
+    for (const auto& p : processes) {
+        std::wstring tag = p.processName + L" (PID " + std::to_wstring(p.processId) + L")";
+        HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, p.processId);
+        if (!hProcess) {
+            summary.failed++;
+            summary.detail += L"失败: " + tag + L" [无法打开, 错误 " +
+                              std::to_wstring(GetLastError()) + L"]\n";
+            continue;
+        }
+        BOOL ok = TerminateProcess(hProcess, 1);
+        DWORD err = GetLastError();
+        CloseHandle(hProcess);
+        if (ok) {
+            summary.succeeded++;
+            summary.detail += L"已结束: " + tag + L"\n";
+        } else {
+            summary.failed++;
+            summary.detail += L"失败: " + tag + L" [错误 " + std::to_wstring(err) + L"]\n";
         }
     }
-    
-    RmEndSession(sessionHandle);
-
-    // 如果没有找到进程，尝试显示错误信息以帮助诊断
-    if (processes.empty()) {
-        DWORD lastError = GetLastError();
-        WCHAR errorMsg[256];
-        swprintf_s(errorMsg, L"路径: %s\n错误代码: %d", fullPath.c_str(), lastError);
-        OutputDebugStringW(errorMsg);
-    }
-
-    return processes;
+    return summary;
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
@@ -230,16 +276,40 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     std::wstring filePath = argv[1];
     LocalFree(argv);
 
-    auto processes = GetProcessesUsingFile(filePath);
-    
-    if (processes.empty()) {
-        MessageBox(NULL, L"没有进程正在使用此文件", L"文件使用情况", MB_OK | MB_ICONINFORMATION);
-    } else {
+    std::wstring diagnostic;
+    auto processes = GetProcessesUsingFile(filePath, diagnostic);
+
+    if (!processes.empty()) {
         std::wstring message = L"以下进程正在使用此文件：\n\n";
         for (const auto& process : processes) {
             message += FormatProcessInfo(process);
         }
-        MessageBox(NULL, message.c_str(), L"文件使用情况", MB_OK | MB_ICONINFORMATION);
+        message += L"是否结束这些进程？\n\n"
+                   L"默认选中“否”；选择“是”将强制结束以上全部进程。";
+
+        // MB_DEFBUTTON2：默认焦点在“否”，避免误按回车导致强制结束进程
+        int answer = MessageBox(NULL, message.c_str(), L"文件使用情况",
+                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        if (answer == IDYES) {
+            auto summary = TerminateProcesses(processes);
+            std::wstring result = L"操作结果：成功 " + std::to_wstring(summary.succeeded) +
+                                  L" 个，失败 " + std::to_wstring(summary.failed) + L" 个\n\n" +
+                                  summary.detail;
+
+            std::wstring recheckDiagnostic;
+            auto remaining = GetProcessesUsingFile(filePath, recheckDiagnostic);
+            if (remaining.empty()) {
+                result += L"\n复查：该文件当前已无占用。";
+            } else {
+                result += L"\n复查：仍有 " + std::to_wstring(remaining.size()) + L" 个进程占用该文件。";
+            }
+            MessageBox(NULL, result.c_str(), L"结束进程结果", MB_OK | MB_ICONINFORMATION);
+        }
+    } else if (!diagnostic.empty()) {
+        std::wstring message = L"检测未能完成：\n" + diagnostic;
+        MessageBox(NULL, message.c_str(), L"文件使用情况", MB_OK | MB_ICONWARNING);
+    } else {
+        MessageBox(NULL, L"没有进程正在使用此文件", L"文件使用情况", MB_OK | MB_ICONINFORMATION);
     }
 
     return 0;
